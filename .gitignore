@@ -26,6 +26,11 @@ tokens.json
 # Local list registry database
 lists.db
 
+# OAuth store (registered clients + issued tokens)
+oauth.db
+oauth.db-wal
+oauth.db-shm
+
 mcp.json
 
 # Editor directories and files

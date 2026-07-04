@@ -91,7 +91,9 @@ export function getListById(id: string): ListEntry | undefined {
 }
 
 // Merge API-returned lists (well-known) with locally tracked lists, deduplicating by ID
-export function mergeLists(apiLists: { id: string; displayName: string; wellknownListName?: string; isOwner?: boolean; isShared?: boolean }[]): ListEntry[] {
+export function mergeLists(
+  apiLists: { id: string; displayName: string; wellknownListName?: string; isOwner?: boolean; isShared?: boolean }[],
+): ListEntry[] {
   // Ensure all API-returned lists are persisted locally
   for (const list of apiLists) {
     saveList(list)

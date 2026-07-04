@@ -8,6 +8,20 @@ import express, { Request, Response, NextFunction } from "express"
 import { randomUUID } from "crypto"
 import { ConfidentialClientApplication, Configuration, LogLevel } from "@azure/msal-node"
 import { saveList, getAllLists, updateList, removeList, mergeLists } from "./list-registry.js"
+import {
+  registerClient,
+  getClient,
+  createAuthCode,
+  consumeAuthCode,
+  verifyPkce,
+  issueTokens,
+  refreshAccessToken,
+  verifyAccessToken,
+  protectedResourceMetadata,
+  authorizationServerMetadata,
+  renderAuthorizePage,
+  type AuthorizePageParams,
+} from "./oauth-provider.js"
 
 interface StoredTokens {
   accessToken: string
@@ -41,8 +55,11 @@ async function loadTokens(): Promise<StoredTokens | null> {
         scope: "offline_access Tasks.Read Tasks.ReadWrite Tasks.Read.Shared Tasks.ReadWrite.Shared User.Read",
       }),
     })
-    if (!resp.ok) { console.error("Token refresh failed:", await resp.text()); return null }
-    const data = await resp.json() as any
+    if (!resp.ok) {
+      console.error("Token refresh failed:", await resp.text())
+      return null
+    }
+    const data = (await resp.json()) as any
     const refreshed: StoredTokens = {
       ...tokens,
       accessToken: data.access_token,
@@ -161,7 +178,10 @@ async function makePagedGraphRequest<T>(url: string, token: string): Promise<T[]
   let nextUrl: string | undefined = url
 
   while (nextUrl) {
-    const data: { value: T[]; "@odata.nextLink"?: string } | null = await makeGraphRequest<{ value: T[]; "@odata.nextLink"?: string }>(nextUrl, token)
+    const data: { value: T[]; "@odata.nextLink"?: string } | null = await makeGraphRequest<{
+      value: T[]
+      "@odata.nextLink"?: string
+    }>(nextUrl, token)
     if (!data) break
     results.push(...(data.value || []))
     nextUrl = data["@odata.nextLink"]
@@ -1982,19 +2002,34 @@ export async function startServer(config?: ServerConfig): Promise<void> {
 
     const app = express()
     app.use(express.json())
+    // /token and /authorize (and the DCR /register some clients send form-encoded)
+    // use application/x-www-form-urlencoded per the OAuth spec.
+    app.use(express.urlencoded({ extended: true }))
 
-    // API key auth middleware — set MCP_API_KEY env var to enable
-    const apiKey = process.env.MCP_API_KEY
+    const publicUrl = process.env.PUBLIC_URL ?? `http://localhost:${parseInt(process.env.PORT ?? "3001", 10)}`
+    const tenantId = process.env.TENANT_ID ?? "consumers"
+    const redirectUri = process.env.REDIRECT_URI ?? `${publicUrl}/callback`
+
+    // Dashboard basic-auth config, also reused as the login gate for the OAuth
+    // authorization endpoint.
+    const dashboardPassword = process.env.DASHBOARD_PASSWORD
+    const dashboardUsername = process.env.DASHBOARD_USERNAME ?? "admin"
+    const dashboardPaths = ["/", "/auth", "/callback"]
+
+    // Optional legacy static API key. When set, it is still accepted as a bearer
+    // token on /mcp so existing deployments keep working; new clients use OAuth.
+    const legacyApiKey = process.env.MCP_API_KEY
+    const resourceMetadataUrl = `${publicUrl}/.well-known/oauth-protected-resource`
+
+    // ── CORS ── browser-based MCP clients (inspector, web connectors) need this
+    // for the discovery, registration and token requests, plus the MCP endpoint.
     app.use((req: Request, res: Response, next: NextFunction) => {
-      if (!apiKey) return next() // no key set = open (local dev)
-      // Health check is always public
-      if (req.path === "/health") return next()
-      // Dashboard & OAuth routes use separate DASHBOARD_PASSWORD basic auth (handled below)
-      const dashboardPaths = ["/", "/auth", "/callback"]
-      if (dashboardPaths.includes(req.path)) return next()
-      const auth = req.headers.authorization
-      if (!auth || auth !== `Bearer ${apiKey}`) {
-        res.status(401).json({ error: "Unauthorized" })
+      res.setHeader("Access-Control-Allow-Origin", req.headers.origin ?? "*")
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+      res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, mcp-session-id, mcp-protocol-version")
+      res.setHeader("Access-Control-Expose-Headers", "WWW-Authenticate, mcp-session-id")
+      if (req.method === "OPTIONS") {
+        res.sendStatus(204)
         return
       }
       next()
@@ -2005,10 +2040,24 @@ export async function startServer(config?: ServerConfig): Promise<void> {
       res.json({ status: "ok", server: "microsoft-todo-mcp" })
     })
 
+    // ── OAuth bearer-token guard for the MCP endpoint ──────────────────────
+    // Accepts an OAuth access token issued by this server, or the legacy API key
+    // when MCP_API_KEY is configured. On failure, advertises the resource
+    // metadata document so compliant clients can start the OAuth flow (RFC 9728).
+    const requireMcpAuth = (req: Request, res: Response, next: NextFunction) => {
+      const header = req.headers.authorization ?? ""
+      const token = header.startsWith("Bearer ") ? header.slice(7) : ""
+      if (token && (verifyAccessToken(token) || (legacyApiKey && token === legacyApiKey))) {
+        return next()
+      }
+      res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadataUrl}"`)
+      res.status(401).json({
+        error: "invalid_token",
+        error_description: "Missing or invalid access token. Authenticate via OAuth.",
+      })
+    }
+
     // ── Dashboard basic auth (optional — set DASHBOARD_PASSWORD to enable) ──
-    const dashboardPassword = process.env.DASHBOARD_PASSWORD
-    const dashboardUsername = process.env.DASHBOARD_USERNAME ?? "admin"
-    const dashboardPaths = ["/", "/auth", "/callback"]
     app.use((req: Request, res: Response, next: NextFunction) => {
       if (!dashboardPassword) return next()
       if (!dashboardPaths.includes(req.path)) return next()
@@ -2021,16 +2070,183 @@ export async function startServer(config?: ServerConfig): Promise<void> {
       res.status(401).send("Unauthorized")
     })
 
+    // ── OAuth 2.1 authorization server endpoints ───────────────────────────
+
+    // RFC 9728 — Protected Resource Metadata. Clients may probe both the bare
+    // path and the resource-suffixed path.
+    const sendResourceMetadata = (_req: Request, res: Response) => res.json(protectedResourceMetadata(publicUrl))
+    app.get("/.well-known/oauth-protected-resource", sendResourceMetadata)
+    app.get("/.well-known/oauth-protected-resource/mcp", sendResourceMetadata)
+
+    // RFC 8414 — Authorization Server Metadata (with an OIDC-style alias some
+    // clients look for).
+    const sendAuthServerMetadata = (_req: Request, res: Response) => res.json(authorizationServerMetadata(publicUrl))
+    app.get("/.well-known/oauth-authorization-server", sendAuthServerMetadata)
+    app.get("/.well-known/openid-configuration", sendAuthServerMetadata)
+
+    // RFC 7591 — Dynamic Client Registration
+    app.post("/register", (req: Request, res: Response) => {
+      const redirectUris = req.body?.redirect_uris
+      if (!Array.isArray(redirectUris) || redirectUris.length === 0) {
+        res.status(400).json({
+          error: "invalid_client_metadata",
+          error_description: "redirect_uris is required",
+        })
+        return
+      }
+      const client = registerClient(req.body)
+      res.status(201).json({
+        client_id: client.client_id,
+        client_name: client.client_name,
+        redirect_uris: client.redirect_uris,
+        grant_types: client.grant_types,
+        response_types: ["code"],
+        token_endpoint_auth_method: client.token_endpoint_auth_method,
+      })
+    })
+
+    // Authorization endpoint — GET renders the approval/login form.
+    const validateAuthParams = (
+      res: Response,
+      clientId?: string,
+      redirectUri?: string,
+    ): { redirect_uris: string[] } | null => {
+      const client = clientId ? getClient(clientId) : null
+      if (!client) {
+        res.status(400).send("Invalid or unknown client_id")
+        return null
+      }
+      if (!redirectUri || !client.redirect_uris.includes(redirectUri)) {
+        res.status(400).send("Invalid redirect_uri")
+        return null
+      }
+      return client
+    }
+
+    const redirectBack = (res: Response, redirectUri: string, params: Record<string, string | undefined>) => {
+      const url = new URL(redirectUri)
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== "") url.searchParams.set(k, v)
+      }
+      res.redirect(url.toString())
+    }
+
+    app.get("/authorize", (req: Request, res: Response) => {
+      const p = req.query as AuthorizePageParams
+      const client = validateAuthParams(res, p.client_id, p.redirect_uri)
+      if (!client) return
+      if (p.response_type !== "code") {
+        redirectBack(res, p.redirect_uri!, { error: "unsupported_response_type", state: p.state })
+        return
+      }
+      if (!p.code_challenge) {
+        redirectBack(res, p.redirect_uri!, {
+          error: "invalid_request",
+          error_description: "code_challenge is required",
+          state: p.state,
+        })
+        return
+      }
+      // With no dashboard password configured, approve automatically (local dev).
+      if (!dashboardPassword) {
+        const code = createAuthCode({
+          clientId: p.client_id!,
+          redirectUri: p.redirect_uri!,
+          codeChallenge: p.code_challenge!,
+          codeChallengeMethod: p.code_challenge_method ?? "S256",
+          scope: p.scope,
+          resource: p.resource,
+        })
+        redirectBack(res, p.redirect_uri!, { code, state: p.state })
+        return
+      }
+      res.send(renderAuthorizePage({ params: p, clientName: getClient(p.client_id!)?.client_name, error: null }))
+    })
+
+    // Authorization endpoint — POST validates the password and issues a code.
+    app.post("/authorize", (req: Request, res: Response) => {
+      const p = req.body as AuthorizePageParams & { password?: string }
+      const client = validateAuthParams(res, p.client_id, p.redirect_uri)
+      if (!client) return
+      if (dashboardPassword && p.password !== dashboardPassword) {
+        res.status(401).send(
+          renderAuthorizePage({
+            params: p,
+            clientName: getClient(p.client_id!)?.client_name,
+            error: "Incorrect password. Please try again.",
+          }),
+        )
+        return
+      }
+      if (!p.code_challenge) {
+        redirectBack(res, p.redirect_uri!, {
+          error: "invalid_request",
+          error_description: "code_challenge is required",
+          state: p.state,
+        })
+        return
+      }
+      const code = createAuthCode({
+        clientId: p.client_id!,
+        redirectUri: p.redirect_uri!,
+        codeChallenge: p.code_challenge!,
+        codeChallengeMethod: p.code_challenge_method ?? "S256",
+        scope: p.scope,
+        resource: p.resource,
+      })
+      redirectBack(res, p.redirect_uri!, { code, state: p.state })
+    })
+
+    // Token endpoint — authorization_code (with PKCE) and refresh_token grants.
+    app.post("/token", (req: Request, res: Response) => {
+      const grantType = req.body?.grant_type
+
+      if (grantType === "authorization_code") {
+        const { code, code_verifier, redirect_uri, client_id } = req.body
+        const authCode = code ? consumeAuthCode(code) : null
+        if (!authCode) {
+          res.status(400).json({ error: "invalid_grant", error_description: "Invalid or expired authorization code" })
+          return
+        }
+        if (authCode.redirectUri !== redirect_uri) {
+          res.status(400).json({ error: "invalid_grant", error_description: "redirect_uri mismatch" })
+          return
+        }
+        if (client_id && authCode.clientId !== client_id) {
+          res.status(400).json({ error: "invalid_grant", error_description: "client_id mismatch" })
+          return
+        }
+        if (!verifyPkce(code_verifier, authCode.codeChallenge, authCode.codeChallengeMethod)) {
+          res.status(400).json({ error: "invalid_grant", error_description: "PKCE verification failed" })
+          return
+        }
+        res.json(issueTokens({ clientId: authCode.clientId, scope: authCode.scope, resource: authCode.resource }))
+        return
+      }
+
+      if (grantType === "refresh_token") {
+        const tokens = refreshAccessToken(req.body?.refresh_token)
+        if (!tokens) {
+          res.status(400).json({ error: "invalid_grant", error_description: "Invalid refresh token" })
+          return
+        }
+        res.json(tokens)
+        return
+      }
+
+      res.status(400).json({ error: "unsupported_grant_type" })
+    })
+
     // ── OAuth / Dashboard ──────────────────────────────────────────────────
 
-    const publicUrl = process.env.PUBLIC_URL ?? `http://localhost:${parseInt(process.env.PORT ?? "3001", 10)}`
-    const tenantId = process.env.TENANT_ID ?? "consumers"
-    const redirectUri = process.env.REDIRECT_URI ?? `${publicUrl}/callback`
-
     const msalScopes = [
-      "offline_access", "openid", "profile",
-      "Tasks.Read", "Tasks.Read.Shared",
-      "Tasks.ReadWrite", "Tasks.ReadWrite.Shared",
+      "offline_access",
+      "openid",
+      "profile",
+      "Tasks.Read",
+      "Tasks.Read.Shared",
+      "Tasks.ReadWrite",
+      "Tasks.ReadWrite.Shared",
       "User.Read",
     ]
 
@@ -2061,23 +2277,26 @@ export async function startServer(config?: ServerConfig): Promise<void> {
             headers: { Authorization: `Bearer ${tokens.accessToken}` },
           })
           if (r.ok) {
-            const u = await r.json() as any
+            const u = (await r.json()) as any
             userEmail = u.mail ?? u.userPrincipalName
           }
         } catch {}
       }
-      res.send(renderDashboard({
-        connected: !!tokens,
-        userEmail,
-        tokenExpiresAt: (tokens as any)?.expiresAt,
-        apiKey: process.env.MCP_API_KEY,
-        publicUrl,
-      }))
+      res.send(
+        renderDashboard({
+          connected: !!tokens,
+          userEmail,
+          tokenExpiresAt: (tokens as any)?.expiresAt,
+          legacyApiKey,
+          publicUrl,
+        }),
+      )
     })
 
     // Start OAuth flow
     app.get("/auth", (_req: Request, res: Response) => {
-      cca.getAuthCodeUrl({ scopes: msalScopes, redirectUri, prompt: "consent", responseMode: "query" as any })
+      cca
+        .getAuthCodeUrl({ scopes: msalScopes, redirectUri, prompt: "consent", responseMode: "query" as any })
         .then((url) => res.redirect(url))
         .catch((err) => res.status(500).send(`Error generating auth URL: ${err.message}`))
     })
@@ -2104,17 +2323,25 @@ export async function startServer(config?: ServerConfig): Promise<void> {
 
         const tokenPath = process.env.MSTODO_TOKEN_FILE ?? join(process.cwd(), "tokens.json")
         const existing = existsSync(tokenPath) ? JSON.parse(readFileSync(tokenPath, "utf8")) : {}
-        writeFileSync(tokenPath, JSON.stringify({
-          ...existing,
-          accessToken: response.accessToken,
-          refreshToken,
-          expiresAt: Date.now() + ((response as any).expiresIn ?? 3600) * 1000 - 5 * 60 * 1000,
-          tokenType: response.tokenType,
-          scopes: response.scopes,
-          clientId: process.env.CLIENT_ID,
-          clientSecret: process.env.CLIENT_SECRET,
-          tenantId,
-        }, null, 2), "utf8")
+        writeFileSync(
+          tokenPath,
+          JSON.stringify(
+            {
+              ...existing,
+              accessToken: response.accessToken,
+              refreshToken,
+              expiresAt: Date.now() + ((response as any).expiresIn ?? 3600) * 1000 - 5 * 60 * 1000,
+              tokenType: response.tokenType,
+              scopes: response.scopes,
+              clientId: process.env.CLIENT_ID,
+              clientSecret: process.env.CLIENT_SECRET,
+              tenantId,
+            },
+            null,
+            2,
+          ),
+          "utf8",
+        )
 
         res.redirect("/")
       } catch (err: any) {
@@ -2127,7 +2354,7 @@ export async function startServer(config?: ServerConfig): Promise<void> {
     // Mutex to prevent concurrent new-session races
     let connecting = false
 
-    app.post("/mcp", async (req: Request, res: Response) => {
+    app.post("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
       const sessionId = req.headers["mcp-session-id"] as string | undefined
 
       if (sessionId && sessions.has(sessionId)) {
@@ -2146,13 +2373,17 @@ export async function startServer(config?: ServerConfig): Promise<void> {
       try {
         // Close any existing session before accepting a new one
         if (sessions.size > 0) {
-          try { await server.close() } catch {}
+          try {
+            await server.close()
+          } catch {}
           sessions.clear()
         }
 
         const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
-          onsessioninitialized: (id: string): void => { sessions.set(id, transport) },
+          onsessioninitialized: (id: string): void => {
+            sessions.set(id, transport)
+          },
         })
         transport.onclose = () => {
           if (transport.sessionId) sessions.delete(transport.sessionId)
@@ -2164,7 +2395,7 @@ export async function startServer(config?: ServerConfig): Promise<void> {
       }
     })
 
-    app.get("/mcp", async (req: Request, res: Response) => {
+    app.get("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
       const sessionId = req.headers["mcp-session-id"] as string | undefined
       if (!sessionId || !sessions.has(sessionId)) {
         res.status(400).json({ error: "Invalid or missing session ID" })
@@ -2173,7 +2404,7 @@ export async function startServer(config?: ServerConfig): Promise<void> {
       await sessions.get(sessionId)!.handleRequest(req, res)
     })
 
-    app.delete("/mcp", async (req: Request, res: Response) => {
+    app.delete("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
       const sessionId = req.headers["mcp-session-id"] as string | undefined
       if (sessionId && sessions.has(sessionId)) {
         await sessions.get(sessionId)!.close()
@@ -2186,10 +2417,14 @@ export async function startServer(config?: ServerConfig): Promise<void> {
     app.listen(port, () => {
       console.error(`Microsoft To Do MCP server listening on port ${port}`)
       console.error(`MCP endpoint: http://localhost:${port}/mcp`)
-      if (apiKey) {
-        console.error("API key auth: enabled")
-      } else {
-        console.error("API key auth: disabled (set MCP_API_KEY to enable)")
+      console.error(`OAuth auth: enabled (authorization server at ${publicUrl})`)
+      if (legacyApiKey) {
+        console.error("Legacy API key: accepted as bearer token (MCP_API_KEY set)")
+      }
+      if (!dashboardPassword) {
+        console.error(
+          "WARNING: DASHBOARD_PASSWORD not set — OAuth authorization approves automatically. Set it to require a login.",
+        )
       }
     })
   } catch (error) {

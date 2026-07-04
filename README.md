@@ -28,14 +28,19 @@ Your laptop / any machine
         ▼
 https://todo-mcp.yourdomain.com
         │
-        ├── /          → Dashboard (connection status + quick-add commands)
-        ├── /auth      → Start Microsoft OAuth
-        ├── /callback  → OAuth callback (saves tokens)
-        ├── /health    → Health check
-        └── /mcp       → MCP endpoint (API key protected)
+        ├── /                                        → Dashboard (connection status + quick-add commands)
+        ├── /auth                                     → Start Microsoft OAuth
+        ├── /callback                                 → Microsoft OAuth callback (saves tokens)
+        ├── /health                                   → Health check
+        ├── /.well-known/oauth-protected-resource     → MCP OAuth resource metadata (RFC 9728)
+        ├── /.well-known/oauth-authorization-server   → MCP OAuth server metadata (RFC 8414)
+        ├── /register                                 → Dynamic Client Registration (RFC 7591)
+        ├── /authorize                                → OAuth authorization endpoint (PKCE)
+        ├── /token                                    → OAuth token endpoint
+        └── /mcp                                      → MCP endpoint (OAuth 2.1 protected)
 ```
 
-You authenticate once via the dashboard. Tokens are stored on your server and auto-refreshed. Your API key protects the MCP endpoint so only your machines can use it.
+You authenticate your Microsoft account once via the dashboard. Tokens are stored on your server and auto-refreshed. The MCP endpoint itself is protected with **OAuth 2.1**: MCP clients discover the flow automatically, register, and obtain an access token — no pre-shared API key to copy around. You approve each client in the browser with your dashboard password.
 
 ---
 
@@ -44,8 +49,8 @@ You authenticate once via the dashboard. Tokens are stored on your server and au
 - **Fixes personal account list limitation** — SQLite registry ensures all your lists are always visible
 - **HTTP transport** — connect from any machine, not just localhost
 - **Dashboard** — web UI to connect your Microsoft account and get copy-paste setup commands for Claude Code, Cursor, and Claude Desktop
-- **API key auth** — protects the `/mcp` endpoint
-- **Dashboard password** — HTTP basic auth on the dashboard so only you can access it
+- **OAuth 2.1 auth** — the `/mcp` endpoint is protected with standard OAuth (Dynamic Client Registration + PKCE); clients authenticate automatically, no pasted API key
+- **Dashboard password** — HTTP basic auth on the dashboard, and the login used to approve MCP clients during authorization
 - **Auto token refresh** — tokens refresh automatically, no manual intervention
 - **15 MCP tools** — full task management: lists, tasks, checklist items
 
@@ -100,10 +105,12 @@ TENANT_ID=consumers
 PORT=3001
 PUBLIC_URL=https://todo-mcp.yourdomain.com
 REDIRECT_URI=https://todo-mcp.yourdomain.com/callback
-MCP_API_KEY=your_secret_api_key        # openssl rand -hex 32
 DASHBOARD_USERNAME=admin               # username for dashboard login
-DASHBOARD_PASSWORD=your_dashboard_pass  # set this — protects /auth
+DASHBOARD_PASSWORD=your_dashboard_pass  # set this — protects /auth AND approves OAuth clients
+# MCP_API_KEY=your_secret_api_key       # optional legacy fallback (openssl rand -hex 32)
 ```
+
+The `/mcp` endpoint uses OAuth 2.1, so there's no API key to configure — clients authenticate through the OAuth flow. `DASHBOARD_PASSWORD` is what you enter in the browser to approve a client.
 
 ### 3. Run the server
 
@@ -117,12 +124,11 @@ Open `https://todo-mcp.yourdomain.com` in your browser, enter your dashboard pas
 
 ### 5. Connect your AI client
 
-The dashboard shows ready-to-copy commands. Or manually:
+The dashboard shows ready-to-copy commands. There's no API key — just point your client at the `/mcp` URL and it will start the OAuth flow. On first connection your client opens a browser window; enter your dashboard password to approve it.
 
 **Claude Code:**
 ```bash
-claude mcp add --transport http mstodo https://todo-mcp.yourdomain.com/mcp \
-  --header "Authorization: Bearer your_api_key"
+claude mcp add --transport http mstodo https://todo-mcp.yourdomain.com/mcp
 ```
 
 **Cursor** — add to `~/.cursor/mcp.json`:
@@ -130,8 +136,7 @@ claude mcp add --transport http mstodo https://todo-mcp.yourdomain.com/mcp \
 {
   "mcpServers": {
     "mstodo": {
-      "url": "https://todo-mcp.yourdomain.com/mcp",
-      "headers": { "Authorization": "Bearer your_api_key" }
+      "url": "https://todo-mcp.yourdomain.com/mcp"
     }
   }
 }
@@ -142,12 +147,13 @@ claude mcp add --transport http mstodo https://todo-mcp.yourdomain.com/mcp \
 {
   "mcpServers": {
     "mstodo": {
-      "url": "https://todo-mcp.yourdomain.com/mcp",
-      "headers": { "Authorization": "Bearer your_api_key" }
+      "url": "https://todo-mcp.yourdomain.com/mcp"
     }
   }
 }
 ```
+
+Your client detects the `401` + `WWW-Authenticate` response, discovers the authorization server, registers itself (Dynamic Client Registration), and runs the Authorization Code + PKCE flow. Access tokens are refreshed automatically.
 
 ---
 
@@ -155,10 +161,27 @@ claude mcp add --transport http mstodo https://todo-mcp.yourdomain.com/mcp \
 
 | Layer | Protection |
 |-------|-----------|
-| `/mcp` | `MCP_API_KEY` — required on every MCP request |
+| `/mcp` | **OAuth 2.1** — Authorization Code + PKCE; every request needs a valid access token |
+| OAuth authorization (`/authorize`) | `DASHBOARD_PASSWORD` — you approve each client in the browser |
 | Dashboard `/`, `/auth`, `/callback` | `DASHBOARD_USERNAME` + `DASHBOARD_PASSWORD` — HTTP basic auth |
 
-Always set `DASHBOARD_PASSWORD`. Without it, anyone who knows your URL can visit the dashboard and trigger an OAuth flow that overwrites your tokens. `DASHBOARD_USERNAME` defaults to `admin`.
+Always set `DASHBOARD_PASSWORD`. It does double duty: it protects the dashboard, and it's the login that approves MCP clients during authorization. **Without it the authorization endpoint approves any client automatically** (fine for local dev, unsafe when exposed). `DASHBOARD_USERNAME` defaults to `admin`.
+
+### OAuth endpoints
+
+The server acts as its own OAuth 2.1 authorization server, implementing:
+
+- **RFC 9728** — Protected Resource Metadata (`/.well-known/oauth-protected-resource`)
+- **RFC 8414** — Authorization Server Metadata (`/.well-known/oauth-authorization-server`)
+- **RFC 7591** — Dynamic Client Registration (`/register`)
+- **RFC 7636** — Authorization Code grant with PKCE (`/authorize`, `/token`)
+- Refresh Token grant with token rotation
+
+Registered clients and issued tokens are stored in a local SQLite database (`oauth.db`, configurable via `OAUTH_DB_PATH`).
+
+### Legacy API key
+
+If you have older clients that can't do OAuth, set `MCP_API_KEY`. When present, that static key is also accepted as a bearer token on `/mcp` (`Authorization: Bearer <key>`). Leave it unset to use OAuth exclusively.
 
 ---
 
