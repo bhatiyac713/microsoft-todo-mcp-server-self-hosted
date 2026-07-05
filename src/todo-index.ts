@@ -190,6 +190,30 @@ async function makePagedGraphRequest<T>(url: string, token: string): Promise<T[]
   return results
 }
 
+// Delta-based enumeration: like makePagedGraphRequest, but for /delta endpoints.
+// Graph's /me/todo/lists can silently stop paging (omitting @odata.nextLink) before
+// all results are returned; /me/todo/lists/delta is Microsoft's documented workaround
+// for reliable full enumeration. Follows @odata.nextLink across pages and stops once
+// @odata.deltaLink is returned (marks the final page).
+async function makeDeltaGraphRequest<T>(url: string, token: string): Promise<T[]> {
+  const results: T[] = []
+  let nextUrl: string | undefined = url
+
+  while (nextUrl) {
+    const data: { value: T[]; "@odata.nextLink"?: string; "@odata.deltaLink"?: string } | null =
+      await makeGraphRequest<{
+        value: T[]
+        "@odata.nextLink"?: string
+        "@odata.deltaLink"?: string
+      }>(nextUrl, token)
+    if (!data) break
+    results.push(...(data.value || []))
+    nextUrl = data["@odata.nextLink"]
+  }
+
+  return results
+}
+
 // Authentication helper using delegated flow with token manager
 async function getAccessToken(): Promise<string | null> {
   try {
@@ -388,7 +412,7 @@ server.tool(
       }
 
       // Fetch from API (returns well-known lists) and merge with local registry
-      const apiLists = await makePagedGraphRequest<TaskList>(`${MS_GRAPH_BASE}/me/todo/lists`, token)
+      const apiLists = await makeDeltaGraphRequest<TaskList>(`${MS_GRAPH_BASE}/me/todo/lists/delta`, token)
       const lists = mergeLists(apiLists)
 
       if (lists.length === 0) {
@@ -469,7 +493,7 @@ server.tool(
       }
 
       // Fetch from API (returns well-known lists) and merge with local registry
-      const apiLists = await makePagedGraphRequest<TaskList>(`${MS_GRAPH_BASE}/me/todo/lists`, token)
+      const apiLists = await makeDeltaGraphRequest<TaskList>(`${MS_GRAPH_BASE}/me/todo/lists/delta`, token)
       const lists = mergeLists(apiLists)
 
       if (lists.length === 0) {
@@ -933,20 +957,27 @@ server.tool(
 
       console.error(`Making request to: ${url}`)
 
-      const response = await makeGraphRequest<{ value: Task[]; "@odata.count"?: number }>(url, token)
-
-      if (!response) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Failed to retrieve tasks for list: ${listId}`,
-            },
-          ],
+      // If the caller didn't request a specific page size via $top, fetch every page
+      // so results aren't silently truncated at Graph's default page size.
+      let tasks: Task[]
+      let odataCount: number | undefined
+      if (top === undefined) {
+        tasks = await makePagedGraphRequest<Task>(url, token)
+      } else {
+        const response = await makeGraphRequest<{ value: Task[]; "@odata.count"?: number }>(url, token)
+        if (!response) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Failed to retrieve tasks for list: ${listId}`,
+              },
+            ],
+          }
         }
+        tasks = response.value || []
+        odataCount = response["@odata.count"]
       }
-
-      const tasks = response.value || []
       if (tasks.length === 0) {
         return {
           content: [
@@ -997,10 +1028,15 @@ server.tool(
         return `${taskInfo}\n---`
       })
 
-      // Add count information if requested and available
+      // Add count information if requested and available. When we fully paginated
+      // (top === undefined), tasks.length is the true total; otherwise fall back to
+      // the @odata.count reported alongside the single requested page.
       let countInfo = ""
-      if (count && response["@odata.count"] !== undefined) {
-        countInfo = `Total count: ${response["@odata.count"]}\n\n`
+      if (count) {
+        const total = top === undefined ? tasks.length : odataCount
+        if (total !== undefined) {
+          countInfo = `Total count: ${total}\n\n`
+        }
       }
 
       return {
@@ -1396,24 +1432,11 @@ server.tool(
 
       const taskTitle = taskResponse ? taskResponse.title : "Unknown Task"
 
-      // Fetch the checklist items
-      const response = await makeGraphRequest<{ value: ChecklistItem[] }>(
+      // Fetch the checklist items (paginated, since a task can have more items than one page)
+      const items = await makePagedGraphRequest<ChecklistItem>(
         `${MS_GRAPH_BASE}/me/todo/lists/${listId}/tasks/${taskId}/checklistItems`,
         token,
       )
-
-      if (!response) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Failed to retrieve checklist items for task: ${taskId}`,
-            },
-          ],
-        }
-      }
-
-      const items = response.value || []
       if (items.length === 0) {
         return {
           content: [
@@ -1707,25 +1730,15 @@ server.tool(
       const cutoffDate = new Date()
       cutoffDate.setDate(cutoffDate.getDate() - olderThanDays)
 
-      // Get all completed tasks from source list
-      const tasksResponse = await makeGraphRequest<{ value: Task[] }>(
+      // Get all completed tasks from source list (paginated, since a list can hold
+      // more completed tasks than a single Graph page returns)
+      const completedTasks = await makePagedGraphRequest<Task>(
         `${MS_GRAPH_BASE}/me/todo/lists/${sourceListId}/tasks?$filter=status eq 'completed'`,
         token,
       )
 
-      if (!tasksResponse || !tasksResponse.value) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: "Failed to retrieve tasks from source list",
-            },
-          ],
-        }
-      }
-
       // Filter tasks older than cutoff
-      const tasksToArchive = tasksResponse.value.filter((task) => {
+      const tasksToArchive = completedTasks.filter((task) => {
         if (!task.completedDateTime?.dateTime) return false
         const completedDate = new Date(task.completedDateTime.dateTime)
         return completedDate < cutoffDate

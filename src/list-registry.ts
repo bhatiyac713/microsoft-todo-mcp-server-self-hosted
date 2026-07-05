@@ -90,13 +90,24 @@ export function getListById(id: string): ListEntry | undefined {
   return row ? toEntry(row) : undefined
 }
 
-// Merge API-returned lists (well-known) with locally tracked lists, deduplicating by ID
+// Merge a full API enumeration of lists with locally tracked lists, deduplicating by ID.
+// Treats apiLists as authoritative: upserts everything present, and prunes local rows
+// that are no longer returned by the API (e.g. lists deleted server-side), so the
+// registry doesn't accumulate stale/orphaned entries indefinitely.
 export function mergeLists(
   apiLists: { id: string; displayName: string; wellknownListName?: string; isOwner?: boolean; isShared?: boolean }[],
 ): ListEntry[] {
-  // Ensure all API-returned lists are persisted locally
+  const seenIds = new Set(apiLists.map((list) => list.id))
+
   for (const list of apiLists) {
     saveList(list)
   }
+
+  for (const existing of getAllLists()) {
+    if (!seenIds.has(existing.id)) {
+      removeList(existing.id)
+    }
+  }
+
   return getAllLists()
 }
