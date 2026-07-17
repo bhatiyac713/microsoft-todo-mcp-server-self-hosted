@@ -91,8 +91,24 @@ const server = new McpServer({
   version: "1.0.0",
 })
 
-// Helper function for making Microsoft Graph API requests
-async function makeGraphRequest<T>(url: string, token: string, method = "GET", body?: any): Promise<T | null> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// Statuses worth retrying: rate limiting and transient server-side failures.
+// Graph's /me/todo/lists/{id}/tasks endpoint is known to occasionally return
+// these for a moment under load, which previously got swallowed into a
+// silent "no data" result (see makeGraphRequest's catch block below).
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 408 || (status >= 500 && status < 600)
+}
+
+// Helper function for making Microsoft Graph API requests.
+// Retries transient failures (network errors, 429, 5xx) with backoff before
+// giving up, since a single unlucky attempt should not surface as "no data"
+// to callers — see makePagedGraphRequest/makeDeltaGraphRequest for how a
+// final (non-retryable) failure is distinguished from a genuinely empty page.
+export async function makeGraphRequest<T>(url: string, token: string, method = "GET", body?: any): Promise<T | null> {
   const headers = {
     "User-Agent": USER_AGENT,
     Accept: "application/json",
@@ -100,51 +116,54 @@ async function makeGraphRequest<T>(url: string, token: string, method = "GET", b
     "Content-Type": "application/json",
   }
 
-  try {
-    const options: RequestInit = {
-      method,
-      headers,
-    }
+  const maxAttempts = 4
 
-    if (body && (method === "POST" || method === "PATCH")) {
-      options.body = JSON.stringify(body)
-    }
-
-    console.error(`Making request to: ${url}`)
-    console.error(
-      `Request options: ${JSON.stringify({
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const options: RequestInit = {
         method,
-        headers: {
-          ...headers,
-          Authorization: "Bearer [REDACTED]",
-        },
-      })}`,
-    )
-
-    let response = await fetch(url, options)
-
-    // If we get a 401, try to refresh the token and retry once
-    if (response.status === 401) {
-      console.error("Got 401, attempting token refresh...")
-      const newToken = await getAccessToken() // This will trigger refresh
-      if (newToken && newToken !== token) {
-        // Retry with new token
-        headers.Authorization = `Bearer ${newToken}`
-        response = await fetch(url, { ...options, headers })
+        headers,
       }
-    }
 
-    if (!response.ok) {
-      const errorText = await response.text()
-      console.error(`HTTP error! status: ${response.status}, body: ${errorText}`)
+      if (body && (method === "POST" || method === "PATCH")) {
+        options.body = JSON.stringify(body)
+      }
 
-      // Check for the specific MailboxNotEnabledForRESTAPI error
-      if (errorText.includes("MailboxNotEnabledForRESTAPI")) {
-        console.error(`
+      console.error(`Making request to: ${url} (attempt ${attempt}/${maxAttempts})`)
+      console.error(
+        `Request options: ${JSON.stringify({
+          method,
+          headers: {
+            ...headers,
+            Authorization: "Bearer [REDACTED]",
+          },
+        })}`,
+      )
+
+      let response = await fetch(url, options)
+
+      // If we get a 401, try to refresh the token and retry once
+      if (response.status === 401) {
+        console.error("Got 401, attempting token refresh...")
+        const newToken = await getAccessToken() // This will trigger refresh
+        if (newToken && newToken !== token) {
+          // Retry with new token
+          headers.Authorization = `Bearer ${newToken}`
+          response = await fetch(url, { ...options, headers })
+        }
+      }
+
+      if (!response.ok) {
+        const errorText = await response.text()
+        console.error(`HTTP error! status: ${response.status}, body: ${errorText}`)
+
+        // Check for the specific MailboxNotEnabledForRESTAPI error
+        if (errorText.includes("MailboxNotEnabledForRESTAPI")) {
+          console.error(`
 =================================================================
 ERROR: MailboxNotEnabledForRESTAPI
 
-The Microsoft To Do API is not available for personal Microsoft accounts 
+The Microsoft To Do API is not available for personal Microsoft accounts
 (outlook.com, hotmail.com, live.com, etc.) through the Graph API.
 
 This is a limitation of the Microsoft Graph API, not an authentication issue.
@@ -155,25 +174,49 @@ but API access is restricted for personal accounts.
 =================================================================
         `)
 
-        throw new Error(
-          "Microsoft To Do API is not available for personal Microsoft accounts. See console for details.",
-        )
+          throw new Error(
+            "Microsoft To Do API is not available for personal Microsoft accounts. See console for details.",
+          )
+        }
+
+        if (isRetryableStatus(response.status) && attempt < maxAttempts) {
+          const retryAfter = response.headers.get("Retry-After")
+          const delayMs = retryAfter ? Number(retryAfter) * 1000 : 300 * 2 ** (attempt - 1)
+          console.error(`Retryable HTTP ${response.status}, retrying in ${delayMs}ms...`)
+          await sleep(delayMs)
+          continue
+        }
+
+        throw new Error(`HTTP error! status: ${response.status}, body: ${errorText}`)
       }
 
-      throw new Error(`HTTP error! status: ${response.status}, body: ${errorText}`)
+      const data = await response.json()
+      console.error(`Response received: ${JSON.stringify(data).substring(0, 200)}...`)
+      return data as T
+    } catch (error) {
+      // Network-level failures (DNS, connection reset, timeout) surface as
+      // TypeErrors from fetch — retry those too, they're just as transient
+      // as a 429/5xx.
+      if (error instanceof TypeError && attempt < maxAttempts) {
+        const delayMs = 300 * 2 ** (attempt - 1)
+        console.error(`Network error, retrying in ${delayMs}ms...`, error)
+        await sleep(delayMs)
+        continue
+      }
+      console.error("Error making Graph API request:", error)
+      return null
     }
-
-    const data = await response.json()
-    console.error(`Response received: ${JSON.stringify(data).substring(0, 200)}...`)
-    return data as T
-  } catch (error) {
-    console.error("Error making Graph API request:", error)
-    return null
   }
+
+  return null
 }
 
-// Paginated helper that follows @odata.nextLink until all pages are fetched
-async function makePagedGraphRequest<T>(url: string, token: string): Promise<T[]> {
+// Paginated helper that follows @odata.nextLink until all pages are fetched.
+// makeGraphRequest returns null only after exhausting its own retries, i.e. a
+// genuine failure — that must NOT be treated the same as "no more pages",
+// or a transient mid-pagination error would silently produce a truncated
+// (possibly empty) result that looks like a successful, complete answer.
+export async function makePagedGraphRequest<T>(url: string, token: string): Promise<T[]> {
   const results: T[] = []
   let nextUrl: string | undefined = url
 
@@ -182,7 +225,9 @@ async function makePagedGraphRequest<T>(url: string, token: string): Promise<T[]
       value: T[]
       "@odata.nextLink"?: string
     }>(nextUrl, token)
-    if (!data) break
+    if (!data) {
+      throw new Error(`Failed to fetch page from ${nextUrl} after retries`)
+    }
     results.push(...(data.value || []))
     nextUrl = data["@odata.nextLink"]
   }
@@ -195,7 +240,7 @@ async function makePagedGraphRequest<T>(url: string, token: string): Promise<T[]
 // all results are returned; /me/todo/lists/delta is Microsoft's documented workaround
 // for reliable full enumeration. Follows @odata.nextLink across pages and stops once
 // @odata.deltaLink is returned (marks the final page).
-async function makeDeltaGraphRequest<T>(url: string, token: string): Promise<T[]> {
+export async function makeDeltaGraphRequest<T>(url: string, token: string): Promise<T[]> {
   const results: T[] = []
   let nextUrl: string | undefined = url
 
@@ -206,7 +251,9 @@ async function makeDeltaGraphRequest<T>(url: string, token: string): Promise<T[]
         "@odata.nextLink"?: string
         "@odata.deltaLink"?: string
       }>(nextUrl, token)
-    if (!data) break
+    if (!data) {
+      throw new Error(`Failed to fetch page from ${nextUrl} after retries`)
+    }
     results.push(...(data.value || []))
     nextUrl = data["@odata.nextLink"]
   }

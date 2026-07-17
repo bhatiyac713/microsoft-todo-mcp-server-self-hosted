@@ -16,6 +16,7 @@
     "start": "node dist/todo-index.js",
     "dev": "npm run build && node dist/todo-index.js",
     "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test src/**/*.test.ts",
     "format": "prettier --write \"src/**/*.{ts,html,json}\" \"*.{json,md}\"",
     "format:check": "prettier --check \"src/**/*.{ts,html,json}\" \"*.{json,md}\""
   },
@@ -43,6 +44,7 @@
     "@types/node": "^22.19.0",
     "prettier": "^3.6.2",
     "tsup": "^8.5.0",
+    "tsx": "^4.23.1",
     "typescript": "^5.9.3"
   },
   "type": "module",
