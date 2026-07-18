@@ -85,12 +85,6 @@ console.error("Current working directory:", process.cwd())
 const MS_GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 const USER_AGENT = "microsoft-todo-mcp-server/1.0"
 
-// Create server instance
-const server = new McpServer({
-  name: "mstodo",
-  version: "1.0.0",
-})
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -344,6 +338,11 @@ but API access is restricted for personal accounts.
   }
 }
 
+// Registers all MCP tools on a server instance. Each session gets its own
+// McpServer (see startServer's POST /mcp handler) because the SDK's
+// Protocol.connect() throws if called twice on the same instance — a
+// singleton server can only ever be connected to one transport at a time.
+function registerTools(server: McpServer): void {
 // Server tool to check authentication status
 server.tool(
   "auth-status",
@@ -2053,6 +2052,7 @@ server.tool(
     }
   },
 )
+}
 
 // Main function to start the server
 export async function startServer(config?: ServerConfig): Promise<void> {
@@ -2411,8 +2411,6 @@ export async function startServer(config?: ServerConfig): Promise<void> {
 
     // Session store — one transport per connected client
     const sessions = new Map<string, StreamableHTTPServerTransport>()
-    // Mutex to prevent concurrent new-session races
-    let connecting = false
 
     app.post("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
       const sessionId = req.headers["mcp-session-id"] as string | undefined
@@ -2423,36 +2421,28 @@ export async function startServer(config?: ServerConfig): Promise<void> {
         return
       }
 
-      // Reject concurrent new-session attempts
-      if (connecting) {
-        res.status(503).json({ error: "Server is connecting. Retry shortly." })
+      if (sessionId && !sessions.has(sessionId)) {
+        res.status(400).json({ error: "Invalid or expired session ID" })
         return
       }
 
-      connecting = true
-      try {
-        // Close any existing session before accepting a new one
-        if (sessions.size > 0) {
-          try {
-            await server.close()
-          } catch {}
-          sessions.clear()
-        }
+      // New session — give it its own McpServer so it doesn't fight over a
+      // shared Protocol instance, which only ever supports one connected
+      // transport at a time (calling connect() twice throws).
+      const mcpServer = new McpServer({ name: "mstodo", version: "1.0.0" })
+      registerTools(mcpServer)
 
-        const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => randomUUID(),
-          onsessioninitialized: (id: string): void => {
-            sessions.set(id, transport)
-          },
-        })
-        transport.onclose = () => {
-          if (transport.sessionId) sessions.delete(transport.sessionId)
-        }
-        await server.connect(transport)
-        await transport.handleRequest(req, res, req.body)
-      } finally {
-        connecting = false
+      const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (id: string): void => {
+          sessions.set(id, transport)
+        },
+      })
+      transport.onclose = () => {
+        if (transport.sessionId) sessions.delete(transport.sessionId)
       }
+      await mcpServer.connect(transport)
+      await transport.handleRequest(req, res, req.body)
     })
 
     app.get("/mcp", requireMcpAuth, async (req: Request, res: Response) => {
